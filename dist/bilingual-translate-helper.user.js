@@ -3,7 +3,7 @@
 // @name:en      Bilingual Translate Helper - AI Web & Video Subtitle Translator
 // @description  网页与视频字幕（YouTube、X/Twitter）的 AI 双语翻译工具：DeepSeek / OpenAI 兼容接口、双语或仅译文、输入框三连空格翻译、悬浮球控制面板
 // @description:en  AI bilingual translation for web pages and video subtitles (YouTube, X/Twitter): DeepSeek / OpenAI-compatible APIs, dual or translation-only modes, triple-space input translation, floating ball panel.
-// @version 1.1.3
+// @version 1.1.4
 // @namespace    https://bilingual-translate-helper.local
 // @author       Bilingual Translate Helper
 // @license      MIT
@@ -8166,6 +8166,11 @@ function SubtitleTranslator(app) {
   this._domTranslation = '';
   this._domPending = false;
   this._nativeCCEnabled = false;
+  this._nativeCCWatchTimer = null;
+  this._nativeCCSeenOn = false;
+  this._nativeCCDisableTimer = null;
+  this._autoEnableSuppressedFor = '';
+  this._nativeCCSuppressed = false;
   this._pendingTimer = null;
   var savedPositions = null;
   try { savedPositions = this.app.store.get('subtitle.positions', null); } catch (ePos) {}
@@ -8396,6 +8401,19 @@ SubtitleTranslator.prototype._videoKey = function (video) {
   } catch (e) { return ''; }
 };
 
+/* A stable per-video id used only for transient auto-enable suppression.
+ * It ignores currentSrc, so a quality/range URL change can't revive the
+ * overlay the user just turned off. */
+SubtitleTranslator.prototype._suppressionKey = function () {
+  if (isYouTube()) {
+    try {
+      var m = location.pathname.match(/^\/(?:watch|embed|shorts|live)\/?([\w-]{6,})/) || location.href.match(/[?&]v=([\w-]{6,})/);
+      if (m) return m[1];
+    } catch (e) {}
+  }
+  return this.videoKey || '';
+};
+
 SubtitleTranslator.prototype._onVideoChanged = function (video, key) {
   var self = this;
   var wasEnabled = this.enabled;
@@ -8423,6 +8441,7 @@ SubtitleTranslator.prototype._onVideoChanged = function (video, key) {
   if (wasEnabled) {
     this._removeOverlay();
     this._stopDomFallback();
+    this._stopNativeCCWatch();
     this.enabled = false;
     this._setStatus('loading');
     setTimeout(function () {
@@ -8474,9 +8493,8 @@ SubtitleTranslator.prototype._shouldAutoEnable = function () {
   if (!this.app.store.get('enabled', true)) return false;
   if (!this.video) return false;
   if (this._autoEnableFailedFor && this._autoEnableFailedFor === this.videoKey) return false;
+  if (this._autoEnableSuppressedFor && this._autoEnableSuppressedFor === this._suppressionKey()) return false;
   var host = hostName();
-  var neverSites = this.app.store.get('siteRules.neverSubtitle', []) || [];
-  if (matchAnyHost(neverSites, host)) return false;
   try {
     if (this.video.readyState < 1) return false;
     if (this.video.duration && this.video.duration < 5) return false;
@@ -8542,6 +8560,8 @@ SubtitleTranslator.prototype.enable = async function (silent, fromAuto) {
   if (!this.video) return false;
   clearTimeout(this._autoEnableTimer);
   this._autoEnableTimer = null;
+  this._autoEnableSuppressedFor = '';
+  this._nativeCCSuppressed = false;
   var token = ++this._enableToken;
   var self = this;
   this._translating = false;
@@ -8550,6 +8570,7 @@ SubtitleTranslator.prototype.enable = async function (silent, fromAuto) {
   clearTimeout(this._preTranslationTimer);
   this._preTranslationTimer = null;
   this.enabled = true;
+  this._startNativeCCWatch();
   this.error = null;
   this._errorShown = false;
   this._setStatus('loading');
@@ -8648,6 +8669,7 @@ SubtitleTranslator.prototype.disable = async function (silent, fromAuto) {
   this._seekTranslateTimer = null;
   if (this._settingsRetryTimer) { clearTimeout(this._settingsRetryTimer); this._settingsRetryTimer = null; }
   this.enabled = false;
+  this._stopNativeCCWatch();
   this._stopRenderLoop();
   this._stopDomFallback();
   this._removeOverlay();
@@ -8658,7 +8680,13 @@ SubtitleTranslator.prototype.disable = async function (silent, fromAuto) {
   this._domLastText = '';
   this._domTranslation = '';
   this._setStatus('off');
-  if (!silent && !fromAuto) this._rememberSubtitleSite(false);
+  if (!silent && !fromAuto) {
+    /* A close is a per-video decision, not a permanent site blacklist:
+     * suppress auto-enable for this video only, so re-opening translation and
+     * auto-enable on reload / the next video keep working. */
+    this._autoEnableSuppressedFor = this._suppressionKey();
+    this._nativeCCSuppressed = false;
+  }
   if (!silent) this.app.bus.emit('toast', { type: 'info', text: t('subtitleOff') });
   return true;
 };
@@ -8700,6 +8728,62 @@ SubtitleTranslator.prototype._restoreNativeCCState = function () {
   } catch (e) {}
   this._ccClickedByUs = false;
   this._ccWasOffBeforeEnable = undefined;
+};
+
+/* The bilingual overlay renders independently of YouTube's native CC button,
+ * which is the control most viewers use to turn subtitles off. Mirror it: once
+ * native CC has been on for this enable, switching it off also turns the
+ * overlay off. The debounce ignores transient states while a track reloads. */
+SubtitleTranslator.prototype._startNativeCCWatch = function () {
+  if (!isYouTube() || this._nativeCCWatchTimer) return;
+  var self = this;
+  this._nativeCCWatchTimer = setInterval(function () { self._pollNativeCC(); }, 300);
+};
+
+SubtitleTranslator.prototype._stopNativeCCWatch = function () {
+  if (this._nativeCCWatchTimer) { clearInterval(this._nativeCCWatchTimer); this._nativeCCWatchTimer = null; }
+  if (this._nativeCCDisableTimer) { clearTimeout(this._nativeCCDisableTimer); this._nativeCCDisableTimer = null; }
+  this._nativeCCSeenOn = false;
+};
+
+SubtitleTranslator.prototype._pollNativeCC = function () {
+  var player = this._ytPlayer || document.querySelector('.html5-video-player');
+  var btn = player && player.querySelector('.ytp-subtitles-button');
+  if (!btn) return;
+  var pressed = btn.getAttribute('aria-pressed') === 'true';
+  if (!this.enabled) {
+    /* Suppressed after the user turned native CC off: switching CC back on is
+     * an explicit request to bring the bilingual subtitles back. */
+    if (this._nativeCCSuppressed && pressed) {
+      this._nativeCCSuppressed = false;
+      this._autoEnableSuppressedFor = '';
+      log('native CC on; restoring bilingual subtitles');
+      this.enable(true, true);
+    }
+    return;
+  }
+  if (pressed) {
+    this._nativeCCSeenOn = true;
+    if (this._nativeCCDisableTimer) { clearTimeout(this._nativeCCDisableTimer); this._nativeCCDisableTimer = null; }
+    return;
+  }
+  if (!this._nativeCCSeenOn || this._nativeCCDisableTimer) return;
+  var self = this;
+  this._nativeCCDisableTimer = setTimeout(function () {
+    self._nativeCCDisableTimer = null;
+    if (!self.enabled || !self._nativeCCSeenOn) return;
+    var p = self._ytPlayer || document.querySelector('.html5-video-player');
+    var b = p && p.querySelector('.ytp-subtitles-button');
+    if (b && b.getAttribute('aria-pressed') === 'true') return;
+    /* Native CC switched off: hide the bilingual overlay and suppress only the
+     * automatic re-enable for this video. Persistent site rules stay untouched
+     * so re-opening translation still auto-enables subtitles. */
+    self._autoEnableSuppressedFor = self._suppressionKey();
+    self._nativeCCSuppressed = true;
+    log('native CC off; auto-enable suppressed for this video');
+    self.disable(true, true);
+    if (self._nativeCCSuppressed) self._startNativeCCWatch();
+  }, 350);
 };
 
 /* -------------------------------- loading ------------------------------- */
@@ -10882,6 +10966,18 @@ SubtitleTranslator.prototype.onSettingsChanged = function (path) {
   if (!path || path === '*' || path.indexOf('subtitle') === 0 || path === 'displayMode' || path === 'targetLanguage') {
     this._closeQuickMenu();
     this._syncQuickButton();
+    /* Explicitly turning the subtitle feature / auto mode back on must also undo
+     * a remembered "never auto-subtitle" site rule from an earlier close;
+     * otherwise _shouldAutoEnable() below stays false and nothing happens. */
+    var subOn = this.app.store.get('subtitle.enable', true);
+    var autoOn = this.app.store.get('subtitle.autoEnable', true);
+    var wantsOn = path === 'subtitle.enable' ? subOn
+      : (path === 'subtitle.autoEnable' ? (subOn && autoOn) : false);
+    if ((path === 'subtitle.enable' || path === 'subtitle.autoEnable') && wantsOn) {
+      this._autoEnableSuppressedFor = '';
+      if (this._nativeCCSuppressed) { this._nativeCCSuppressed = false; this._stopNativeCCWatch(); }
+      log('subtitle re-enabled; cleared native-CC suppression');
+    }
     if (this.enabled) {
       this._applyStyles();
       this._render(true);
@@ -10904,6 +11000,9 @@ SubtitleTranslator.prototype.destroy = function () {
   clearInterval(this._detectTimer);
   clearTimeout(this._autoEnableTimer);
   clearTimeout(this._preTranslationTimer);
+  this._stopNativeCCWatch();
+  this._autoEnableSuppressedFor = '';
+  this._nativeCCSuppressed = false;
   this._stopRenderLoop();
   this._stopDomFallback();
   this._removeOverlay();
@@ -12568,7 +12667,8 @@ BTTUI.prototype._openMoreDrawer = function () {
     return row;
   }
   wrap.appendChild(switchRow(t('subtitleAutoEnable'), app.store.get('subtitle.enable', true) && app.store.get('subtitle.autoEnable', true), function (v) {
-    app.store.merge({ subtitle: { enable: v, autoEnable: v } });
+    app.store.set('subtitle.enable', v);
+    app.store.set('subtitle.autoEnable', v);
     if (app.subtitle) app.subtitle.onSettingsChanged('subtitle');
   }));
   wrap.appendChild(switchRow(t('enablePageTranslation'), !matchAnyHost(app.store.get('siteRules.neverTranslate', []), hostName()), function (v) {
