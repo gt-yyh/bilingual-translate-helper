@@ -210,6 +210,8 @@
 
 - 兼容 Safari 的 `webkitfullscreenchange` 事件。
 
+- 版本号统一：脚本内版本（面板底部 `V 1.1.5`、`window.BilingualTranslator.version`）与 `@version` 同步，不再停留在旧的 `1.0.0`。
+
 #### 1.1.4
 
 - **修复字幕「关闭后仍显示 / 自动重开 / 重新打开又不自动开启」的连锁问题**，重写字幕开关状态机：
