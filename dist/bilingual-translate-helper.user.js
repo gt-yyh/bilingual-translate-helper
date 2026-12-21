@@ -3,7 +3,7 @@
 // @name:en      Bilingual Translate Helper - AI Web & Video Subtitle Translator
 // @description  网页与视频字幕（YouTube、X/Twitter）的 AI 双语翻译工具：DeepSeek / OpenAI 兼容接口、双语或仅译文、输入框三连空格翻译、悬浮球控制面板
 // @description:en  AI bilingual translation for web pages and video subtitles (YouTube, X/Twitter): DeepSeek / OpenAI-compatible APIs, dual or translation-only modes, triple-space input translation, floating ball panel.
-// @version 1.1.4
+// @version 1.1.5
 // @namespace    https://bilingual-translate-helper.local
 // @author       Bilingual Translate Helper
 // @license      MIT
@@ -8251,7 +8251,10 @@ SubtitleTranslator.prototype.detect = function (force) {
   if (key !== this.videoKey) this._onVideoChanged(video, key);
   this._ensureQuickButton();
   this._syncQuickButton();
-  if (isX() && this.enabled) this._ensureOverlayHome();
+  /* X reparents its player, and YouTube replaces the player node on SPA
+   * navigation; either can drop the overlay. Re-home whenever the overlay is
+   * gone or parked somewhere else, on every site. */
+  if (this.enabled && this.video && (isX() || this._overlayNeedsHome())) this._ensureOverlayHome();
   if (!this.enabled && this._shouldAutoEnable()) {
     if (!this._autoEnableTimer) {
       this._autoEnableTimer = setTimeout(function () {
@@ -8267,8 +8270,24 @@ SubtitleTranslator.prototype.detect = function (force) {
 
 /* X reparents the player when it expands into the modal/theater/fullscreen
  * view; keep the overlay inside whatever container currently holds the video. */
+SubtitleTranslator.prototype._overlayNeedsHome = function () {
+  if (!this.overlayRoot || !this.overlayRoot.isConnected) return true;
+  var want = this._playerHome(this.video);
+  return !!(want && this.overlayRoot.parentElement !== want);
+};
+
 SubtitleTranslator.prototype._ensureOverlayHome = function () {
-  if (!this.overlayRoot || !this.video) return;
+  if (!this.video) return;
+  if (!this.overlayRoot || !this.overlayRoot.isConnected) {
+    /* The player re-created its DOM and dropped our node: put it back instead
+     * of rendering into a detached subtree. */
+    if (this.enabled) {
+      this._removeOverlay();
+      this._attachOverlay();
+      this._render(true);
+    }
+    return;
+  }
   var want = this._playerHome(this.video);
   var host = this.overlayRoot.parentElement;
   if ((want && host !== want) || (host && !host.contains(this.video))) {
@@ -8280,22 +8299,49 @@ SubtitleTranslator.prototype._ensureOverlayHome = function () {
   this._applyStyles();
 };
 
-/* X enters fullscreen on the video's own parent element (its player calls
+/* <html>/<body> are the document scroll boxes, never a player box. During
+ * fullscreen, position:absolute inside them lays out against the whole document
+ * instead of the viewport, which puts the caption window off-screen. */
+SubtitleTranslator.prototype._isDocumentBox = function (el) {
+  return !el || el === document.documentElement || el === document.body;
+};
+
+/* The element the caption overlay is positioned against.
+ *
+ * X enters fullscreen on the video's own parent element (its player calls
  * requestFullscreen() on video.parentElement), so an overlay parked on
  * [data-testid="videoPlayer"] sits outside the fullscreen subtree and is never
- * painted. Follow X's choice whenever a video is fullscreen. */
+ * painted. Follow X's choice whenever the fullscreen element is a real box.
+ *
+ * YouTube instead calls requestFullscreen() on <html>: the whole page becomes
+ * the fullscreen element while the picture still lives in #movie_player.
+ * Returning <html> here used to move the overlay out of the player, where it
+ * laid out against the document and ended up above the viewport — the overlay
+ * was attached, painted nothing, and YouTube fullscreen showed no translation
+ * subtitles. Keep the overlay in the player for that case. */
 SubtitleTranslator.prototype._playerHome = function (video) {
   var v = video || this.video;
   if (!v) return null;
   try {
     var fs = document.fullscreenElement;
-    if (fs && fs !== v && fs.contains(v)) return fs;
+    if (fs && fs !== v && fs.contains(v) && !this._isDocumentBox(fs)) {
+      var fr = fs.getBoundingClientRect();
+      if (fr.width >= 160 && fr.height >= 120) return fs;
+    }
   } catch (e) {}
-  if (isYouTube()) return this._ytPlayer || document.querySelector('.html5-video-player');
+  if (isYouTube()) {
+    var ytp = this._ytPlayer;
+    if (!ytp || !ytp.isConnected || !ytp.contains(v)) {
+      try { ytp = v.closest('.html5-video-player'); } catch (eC) { ytp = null; }
+      if (!ytp || !ytp.contains(v)) ytp = document.querySelector('.html5-video-player');
+    }
+    if (ytp) { this._ytPlayer = ytp; return ytp; }
+  }
   if (isX()) {
     var xp = null;
     try { xp = v.closest('[data-testid="videoPlayer"]'); } catch (eX) { xp = null; }
-    return xp || v.parentElement || null;
+    if (xp) return xp;
+    return v.parentElement && !this._isDocumentBox(v.parentElement) ? v.parentElement : null;
   }
   return null;
 };
@@ -8473,9 +8519,10 @@ SubtitleTranslator.prototype._listenVideoEvents = function () {
   document.addEventListener('loadedmetadata', function (e) {
     if (self.video && e.target === self.video && self.enabled) { self._render(true); }
   }, true);
-  /* X fullscreens the video's parent element, which may not be the container
-   * the overlay lives in: re-home the overlay, then size it for the new screen. */
-  document.addEventListener('fullscreenchange', function () {
+  /* Fullscreen changes who can paint the overlay: X fullscreens the video's
+   * parent, YouTube fullscreens <html> (where the overlay must stay inside the
+   * player). Re-home first, then size for the new screen and repaint. */
+  var onFullscreenChange = function () {
     if (self.video && self.enabled) self._ensureOverlayHome();
     self._ensureQuickButton();
     self._syncQuickButton();
@@ -8484,7 +8531,10 @@ SubtitleTranslator.prototype._listenVideoEvents = function () {
       self._applyStyles();
       self._render(true);
     }
-  }, true);
+  };
+  document.addEventListener('fullscreenchange', onFullscreenChange, true);
+  /* Safari still fires the prefixed event only. */
+  document.addEventListener('webkitfullscreenchange', onFullscreenChange, true);
 };
 
 SubtitleTranslator.prototype._shouldAutoEnable = function () {
@@ -10149,7 +10199,7 @@ SubtitleTranslator.prototype._attachOverlay = function () {
   var video = this.video;
   if (!video) return;
   var container = this._playerHome(video);
-  if (!container) {
+  if (!container || container === document.documentElement) {
     var rect = video.getBoundingClientRect();
     container = video.parentElement;
     while (container && container !== document.body) {
@@ -10158,7 +10208,7 @@ SubtitleTranslator.prototype._attachOverlay = function () {
       container = container.parentElement;
     }
   }
-  if (!container) container = video.parentElement || document.body;
+  if (!container || container === document.documentElement) container = video.parentElement || document.body;
   this.playerContainer = container;
   try {
     if (getComputedStyle(container).position === 'static') {
@@ -10211,6 +10261,10 @@ SubtitleTranslator.prototype._attachOverlay = function () {
 };
 
 SubtitleTranslator.prototype._setNativeCaptionsHidden = function (hidden) {
+  /* A fullscreen <video> element is painted by the browser alone, so an overlay
+   * living next to it cannot be seen. Hiding the platform captions there would
+   * leave the screen without any subtitles, so keep them in that case. */
+  if (hidden && this._videoIsFullscreenElement()) hidden = false;
   try {
     if (this.playerContainer && this.playerContainer.classList) {
       this.playerContainer.classList.toggle('bt-native-captions-hidden', !!hidden);
@@ -10543,6 +10597,10 @@ SubtitleTranslator.prototype._syncNativeCaptions = function (hasText) {
     if (!self.enabled) return;
     self._setNativeCaptionsHidden(false);
   }, 1200);
+};
+
+SubtitleTranslator.prototype._videoIsFullscreenElement = function () {
+  try { return !!this.video && document.fullscreenElement === this.video; } catch (e) { return false; }
 };
 
 SubtitleTranslator.prototype._startRenderLoop = function () {
